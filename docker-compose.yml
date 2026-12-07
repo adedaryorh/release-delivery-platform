@@ -1,0 +1,168 @@
+name: uptech
+x-platform-env: &platform-env
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-env.py}
+  POSTGRES_HOST: db
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Run scripts/init-env.py}
+  API_IDENTITIES: ${API_IDENTITIES:?Run scripts/init-env.py}
+  GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
+  GITHUB_REPOSITORY_TOKEN: ${GITHUB_REPOSITORY_TOKEN:-}
+  GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+  GITLAB_URL: ${GITLAB_URL:-https://gitlab.com}
+  GITLAB_REPOSITORY_TOKEN: ${GITLAB_REPOSITORY_TOKEN:-}
+  GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:-}
+  OPENPROJECT_URL: ${OPENPROJECT_URL:-}
+  OPENPROJECT_TOKEN: ${OPENPROJECT_TOKEN:-}
+  AI_SERVICE_URL: http://ai:8000
+  AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:?Run scripts/init-env.py}
+  CADDY_ADMIN_SOCKET: /run/uptech-caddy/admin.sock
+  DOCKER_NETWORK: uptech_workloads
+  SOURCE_ROOT: /workspace
+  BUILDKIT_HOST: tcp://buildkit:1234
+  RAILPACK_CACHE_DIR: /cache/railpack
+  ENABLE_PRODUCTION: ${ENABLE_PRODUCTION:-false}
+  GITOPS_DIR: ${GITOPS_DIR:-/gitops}
+  GITOPS_REMOTE: ${GITOPS_REMOTE:-}
+  GITOPS_BRANCH: ${GITOPS_BRANCH:-main}
+  ARGO_URL: ${ARGO_URL:-}
+  ARGO_TOKEN: ${ARGO_TOKEN:-}
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: uptech
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-env.py}
+      POSTGRES_DB: uptech
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U uptech -d uptech"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [control]
+    restart: unless-stopped
+  api:
+    build: ./api
+    user: "65532:65532"
+    environment:
+      <<: *platform-env
+      METRICS_TOKEN_FILE: /run/uptech-metrics/token
+    volumes:
+      - metrics_credentials:/run/uptech-metrics:ro
+    depends_on:
+      db: {condition: service_healthy}
+      observability-init: {condition: service_completed_successfully}
+    networks: [control]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, --fail, http://localhost:8080/ready]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+  worker:
+    build: ./api
+    environment:
+      <<: *platform-env
+      WORKER_ONLY: "true"
+      GITOPS_USERNAME: ${GITOPS_USERNAME:-}
+      GITOPS_TOKEN: ${GITOPS_TOKEN:-}
+    volumes:
+      - ${UPTECH_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+      - type: bind
+        source: ${UPTECH_SOURCE_DIR:-./workspace}
+        target: /workspace
+        read_only: true
+      - railpack_cache:/cache/railpack
+      - caddy_admin:/run/uptech-caddy:ro
+      - ${GITOPS_WORKSPACE_DIR:-./gitops-workspace}:/gitops
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [control, workloads, build]
+    restart: unless-stopped
+  buildkit:
+    image: moby/buildkit:v0.20.2
+    privileged: true
+    command: [--addr, tcp://0.0.0.0:1234]
+    networks: [build]
+    restart: unless-stopped
+  frontend:
+    build: ./frontend
+    networks: [control]
+    restart: unless-stopped
+  caddy:
+    build: ./infra/caddy
+    ports: ["${UPTECH_BIND_HOST:-127.0.0.1}:${UPTECH_PORT:-8080}:80"]
+    volumes:
+      - ./infra/caddy.json:/etc/caddy/caddy.json:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - caddy_admin:/run/uptech-caddy
+    depends_on:
+      api: {condition: service_healthy}
+      frontend: {condition: service_started}
+    networks: [control, workloads]
+    restart: unless-stopped
+  ai:
+    build: ./ai-service
+    environment:
+      AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:?Run scripts/init-env.py}
+      ALLOW_LOCAL_LLM: ${ALLOW_LOCAL_LLM:-false}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_PRICING_JSON: ${LLM_PRICING_JSON:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+    networks: [control]
+    restart: unless-stopped
+  observability-init:
+    image: alpine:3.23
+    command: ["/bin/sh", "/init-credentials.sh"]
+    environment:
+      UPTECH_METRICS_TOKEN: ${UPTECH_METRICS_TOKEN:-}
+      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+    volumes:
+      - ./infra/observability/init-credentials.sh:/init-credentials.sh:ro
+      - metrics_credentials:/metrics
+      - grafana_credentials:/grafana
+    network_mode: none
+    restart: "no"
+  prometheus:
+    image: prom/prometheus:v3.13.6
+    volumes:
+      - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - metrics_credentials:/run/uptech-metrics:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      api: {condition: service_healthy}
+    networks: [control]
+    restart: unless-stopped
+  grafana:
+    image: grafana/grafana:12.4.16
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/uptech-grafana/admin-password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/uptech-dashboards/uptech.json
+    ports: ["${UPTECH_GRAFANA_BIND_HOST:-127.0.0.1}:${UPTECH_GRAFANA_PORT:-3000}:3000"]
+    volumes:
+      - grafana_credentials:/run/uptech-grafana:ro
+      - grafana_data:/var/lib/grafana
+      - ./infra/observability/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/observability/grafana-dashboard.json:/etc/grafana/uptech-dashboards/uptech.json:ro
+    depends_on:
+      observability-init: {condition: service_completed_successfully}
+      prometheus: {condition: service_started}
+    networks: [control]
+    restart: unless-stopped
+networks:
+  control: {}
+  workloads:
+    name: uptech_workloads
+  build: {}
+volumes:
+  postgres_data: {}
+  caddy_data: {}
+  caddy_config: {}
+  caddy_admin: {}
+  railpack_cache: {}
+  metrics_credentials: {}
+  grafana_credentials: {}
+  prometheus_data: {}
+  grafana_data: {}
