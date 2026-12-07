@@ -1,0 +1,70 @@
+stages: [test, build]
+go-test:
+  image: golang:1.23.12
+  stage: test
+  services:
+    - name: postgres:16-alpine
+      alias: db
+  variables:
+    POSTGRES_DB: uptech_test
+    POSTGRES_USER: uptech
+    POSTGRES_PASSWORD: ephemeral-ci-only
+    TEST_DATABASE_URL: postgres://uptech:ephemeral-ci-only@db:5432/uptech_test?sslmode=disable
+  script:
+    - cd api
+    - go test -race -count=1 ./...
+    - go vet ./...
+frontend-build:
+  image: node:20-alpine
+  stage: test
+  script:
+    - cd frontend
+    - npm ci --ignore-scripts
+    - npm run build
+  artifacts:
+    paths: [frontend/dist/]
+    expire_in: 7 days
+ai-test:
+  image: golang:1.23.12
+  stage: test
+  script:
+    - cd ai-service
+    - go test -race -count=1 ./...
+    - go vet ./...
+    - CGO_ENABLED=0 go build -trimpath -o /tmp/uptech-ai .
+api-build:
+  image: golang:1.23.12
+  stage: build
+  script:
+    - cd api
+    - CGO_ENABLED=0 go build -trimpath -o uptech .
+  artifacts:
+    paths: [api/uptech]
+    expire_in: 7 days
+# Publishing images and promotion require deployment-specific registry credentials
+# and explicit release approval. No automatic production deployment is configured.
+
+deployment-smoke:
+  stage: test
+  image: docker:27.5.1-cli
+  services:
+    - name: docker:27.5.1-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+    FF_NETWORK_PER_BUILD: "true"
+    UPTECH_BIND_HOST: "0.0.0.0"
+    UPTECH_BASE_URL: http://docker:8080
+    UPTECH_GRAFANA_BIND_HOST: "0.0.0.0"
+    UPTECH_GRAFANA_URL: http://docker:3000
+  timeout: 35m
+  script:
+    - apk add --no-cache python3
+    - python3 scripts/init-env.py
+    - python3 scripts/check-deployment.py --prepare-fixture
+    - docker compose up --build -d
+    - python3 scripts/check-deployment.py
+  after_script:
+    - if [ "$CI_JOB_STATUS" != success ]; then docker compose logs --tail=100; fi
+    - docker compose down --volumes

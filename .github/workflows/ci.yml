@@ -1,0 +1,99 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: uptech_test
+          POSTGRES_USER: uptech
+          POSTGRES_PASSWORD: ephemeral-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U uptech -d uptech_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgres://uptech:ephemeral-ci-only@localhost:5432/uptech_test?sslmode=disable
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.23.12'
+          cache-dependency-path: api/go.sum
+      - run: go test -race -count=1 ./...
+      - run: go vet ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o uptech .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uptech-api
+          path: api/uptech
+          retention-days: 7
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uptech-frontend
+          path: frontend/dist/
+          retention-days: 7
+
+  ai:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-service
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - run: go test -race -count=1 ./...
+      - run: go vet ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o /tmp/uptech-ai .
+
+  deployment-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 scripts/init-env.py
+      - run: python3 scripts/check-deployment.py --prepare-fixture
+      - run: docker compose up --build -d
+      - run: python3 scripts/check-deployment.py
+      - if: failure()
+        run: docker compose logs --tail=100
+      - if: always()
+        run: docker compose down --volumes
