@@ -1,0 +1,24 @@
+# Replace PROJECT, ENVIRONMENT and REPOSITORY_URL before applying.
+# The Go adapter expects uptech-{project}-{environment} and this exact source path.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: uptech-PROJECT-ENVIRONMENT
+  namespace: argocd
+spec:
+  project: uptech
+  source:
+    repoURL: REPOSITORY_URL
+    targetRevision: main
+    path: environments/ENVIRONMENT/PROJECT
+    directory:
+      recurse: false
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ENVIRONMENT
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: false
+    syncOptions:
+      - CreateNamespace=true

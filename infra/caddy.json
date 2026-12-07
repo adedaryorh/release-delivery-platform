@@ -1,0 +1,10 @@
+{
+  "admin": {"listen": "unix//run/uptech-caddy/admin.sock"},
+  "apps": {"http": {"servers": {"main": {
+    "listen": [":80"],
+    "routes": [
+      {"@id":"platform-api", "match":[{"path":["/api/*", "/health", "/ready"]}], "handle":[{"handler":"reverse_proxy", "upstreams":[{"dial":"api:8080"}]}], "terminal":true},
+      {"@id":"platform-ui", "handle":[{"handler":"reverse_proxy", "upstreams":[{"dial":"frontend:8080"}]}], "terminal":true}
+    ]
+  }}}}
+}
